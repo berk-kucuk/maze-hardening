@@ -1,9 +1,41 @@
 # maze-hardening.install — apply the sysctl profile immediately so hardening is
-# live without a reboot, and silence the LAN-presence daemons once.
+# live without a reboot, silence the LAN-presence daemons once, and make sure
+# removing the package can never take sudo away from wheel.
+#
+# Runs under pacman's scriptlet shell; written for plain POSIX sh.
 
 _apply_sysctl() {
     if [ -d /run/systemd/system ] && command -v sysctl >/dev/null 2>&1; then
         sysctl --system >/dev/null 2>&1 || true
+    fi
+}
+
+# etc/audit/rules.d/maze.rules only reaches the kernel when augenrules merges
+# rules.d and loads it — auditd.service does that at start, nothing does it on
+# a package upgrade. So on a live system with auditd running, load it now;
+# otherwise auditd picks it up at its next start by itself.
+#
+# Immutable mode (-e 2, from any rules.d file) refuses every change until
+# reboot: say so instead of failing. augenrules regenerates
+# /etc/audit/audit.rules from rules.d and runs `auditctl -R` on it; its output
+# (status dumps, "Old style watch rules" notes) is noise here, only the exit
+# status matters. Also run on removal, so maze.rules' rules leave the kernel.
+_load_audit_rules() {
+    [ -d /run/systemd/system ] || return 0
+    command -v augenrules >/dev/null 2>&1 || return 0
+    command -v auditctl >/dev/null 2>&1 || return 0
+    systemctl is-active --quiet auditd.service 2>/dev/null || return 0
+    if [ "$(auditctl -s 2>/dev/null | awk '$1 == "enabled" { print $2 }')" = 2 ]; then
+        echo ">> maze-hardening: audit rules are locked (immutable mode); the updated"
+        echo ">>   rules take effect at the next reboot."
+        return 0
+    fi
+    if augenrules --load >/dev/null 2>&1; then
+        echo ">> maze-hardening: audit rules reloaded."
+    else
+        echo ">> maze-hardening: WARNING: loading the audit rules failed — auditctl stops at"
+        echo ">>   the first bad rule, so the rules after it are NOT active. See:"
+        echo ">>   sudo augenrules --load"
     fi
 }
 
@@ -20,65 +52,142 @@ _apply_sysctl() {
 # to the installed system through unpackfs). The stop/restart half needs a
 # running systemd and is skipped there.
 _LAN_MARK=/var/lib/maze/hardening-lan-silenced
+_LAN_UNITS="passim.service avahi-daemon.socket avahi-daemon.service"
+
 _silence_lan() {
     [ -e "$_LAN_MARK" ] && return 0
-    systemctl mask passim.service avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
+    # shellcheck disable=SC2086  # word splitting of the unit list is intended
+    systemctl mask $_LAN_UNITS >/dev/null 2>&1 || true
     if [ -d /run/systemd/system ]; then
-        systemctl stop passim.service avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
-        systemctl restart systemd-resolved.service >/dev/null 2>&1 || true
+        # shellcheck disable=SC2086
+        systemctl stop $_LAN_UNITS >/dev/null 2>&1 || true
+        # try-restart: pick up zz-maze-privacy.conf only if resolved is already
+        # running. A plain restart would START it on a machine that does not
+        # use systemd-resolved at all.
+        systemctl try-restart systemd-resolved.service >/dev/null 2>&1 || true
     fi
-    mkdir -p "$(dirname "$_LAN_MARK")" 2>/dev/null && : > "$_LAN_MARK" 2>/dev/null || true
+    if ! { mkdir -p "${_LAN_MARK%/*}" && : > "$_LAN_MARK"; } 2>/dev/null; then
+        # Without the marker the next upgrade would mask again and override an
+        # admin's later unmask — say so instead of failing silently.
+        echo ">> maze-hardening: WARNING: could not write $_LAN_MARK;"
+        echo ">>   the next upgrade will mask passim/avahi again."
+    fi
     echo ">> maze-hardening: passim and avahi-daemon masked (no mDNS/LLMNR presence on the LAN)."
     echo ">> maze-hardening: to undo: sudo systemctl unmask avahi-daemon.socket avahi-daemon.service"
 }
 
-# The udev rule and the blacklist take effect on the next boot by themselves;
-# on a live system also unload wl right away if it is loaded on a machine with
-# no Broadcom controller (the case the rule exists for). Unloading is safe there:
-# nothing is bound to it.
-_unload_stray_wl() {
-    [ -d /run/systemd/system ] || return 0
-    grep -qE '^wl ' /proc/modules 2>/dev/null || return 0
-    if ! lspci -n 2>/dev/null | grep -qE ' 14e4:'; then
-        modprobe -r wl >/dev/null 2>&1 \
-            && echo ">> maze-hardening: unloaded the stray Broadcom wl module (no Broadcom hardware here)."
-    fi
-    udevadm control --reload-rules >/dev/null 2>&1 || true
+# On removal, undo the one-time masking — but only masks that are still the
+# plain /dev/null symlinks `systemctl mask` writes — and drop the marker so a
+# later reinstall silences the LAN again. Nothing is enabled or started.
+_restore_lan() {
+    [ -e "$_LAN_MARK" ] || return 0
+    for _u in $_LAN_UNITS; do
+        if [ "$(readlink "/etc/systemd/system/$_u" 2>/dev/null)" = /dev/null ]; then
+            systemctl unmask "$_u" >/dev/null 2>&1 || true
+        fi
+    done
+    rm -f "$_LAN_MARK"
+    rmdir "${_LAN_MARK%/*}" 2>/dev/null || true
+    echo ">> maze-hardening: passim/avahi-daemon unmasked (not started)."
 }
 
-# The wheel sudo rule is packaged now (/etc/sudoers.d/00-maze-wheel). Older
-# installs got the identical rule written by the installer as 10-maze-wheel.
-# Remove that copy — but only when it is exactly the installer's rule and the
-# packaged file parses, so an admin's own edits, or a broken packaged file,
-# can never leave wheel without sudo.
+# The udev rule and the blacklist take effect on the next boot by themselves
+# (pacman's own udev-reload hook picks up the rule). On a live system, also
+# unload wl right away if it is loaded but drives nothing — the case the rule
+# exists for.
+#
+# Decided from sysfs alone: no external tool (lspci) whose absence or failure
+# could be mistaken for "no Broadcom hardware" and drop a working Wi-Fi link in
+# the middle of an upgrade. Any device bound to wl, or any Broadcom network
+# controller present at all, means hands off.
+_unload_stray_wl() {
+    [ -d /run/systemd/system ] || return 0
+    [ -d /sys/module/wl ] || return 0
+    for _dev in /sys/bus/pci/drivers/wl/*:*; do
+        [ -e "$_dev" ] && return 0
+    done
+    for _dev in /sys/bus/pci/devices/*; do
+        [ -r "$_dev/vendor" ] || continue
+        if [ "$(cat "$_dev/vendor" 2>/dev/null)" = 0x14e4 ]; then
+            case "$(cat "$_dev/class" 2>/dev/null)" in
+                0x02*) return 0 ;;
+            esac
+        fi
+    done
+    modprobe -r wl >/dev/null 2>&1 \
+        && echo ">> maze-hardening: unloaded the stray Broadcom wl module (no Broadcom hardware here)."
+    return 0
+}
+
+# ── sudo for wheel ──────────────────────────────────────────────────────────
+# The wheel rule is packaged (/etc/sudoers.d/00-maze-wheel). Root is locked on
+# Maze, so this file is the ONLY way to administer the machine.
+_WHEEL_RULE='%wheel ALL=(ALL:ALL) ALL'
+_OLD_WHEEL=/etc/sudoers.d/10-maze-wheel
+_NEW_WHEEL=/etc/sudoers.d/00-maze-wheel
+
+# Older installs got the identical rule written by the installer as
+# 10-maze-wheel. Remove that copy — but only when it is exactly the installer's
+# rule and the packaged file parses, so an admin's own edits, or a broken
+# packaged file, can never leave wheel without sudo. Also run on install: a
+# reinstall after removal finds the copy _keep_wheel_sudo left behind.
 _tidy_old_wheel_rule() {
-    _old=/etc/sudoers.d/10-maze-wheel
-    _new=/etc/sudoers.d/00-maze-wheel
-    [ -f "$_old" ] && [ -f "$_new" ] || return 0
-    [ "$(grep -v '^[[:space:]]*#' "$_old" | sed '/^[[:space:]]*$/d')" = '%wheel ALL=(ALL:ALL) ALL' ] || return 0
-    command -v visudo >/dev/null 2>&1 && visudo -cf "$_new" >/dev/null 2>&1 || return 0
-    rm -f "$_old" \
+    [ -f "$_OLD_WHEEL" ] && [ -f "$_NEW_WHEEL" ] || return 0
+    [ "$(grep -v '^[[:space:]]*#' "$_OLD_WHEEL" | sed '/^[[:space:]]*$/d')" = "$_WHEEL_RULE" ] || return 0
+    command -v visudo >/dev/null 2>&1 && visudo -cf "$_NEW_WHEEL" >/dev/null 2>&1 || return 0
+    rm -f "$_OLD_WHEEL" \
         && echo ">> maze-hardening: 10-maze-wheel replaced by the packaged 00-maze-wheel (same rule: wheel, with password)."
+}
+
+# Removing the package deletes 00-maze-wheel (a locally edited copy becomes
+# 00-maze-wheel.pacsave, which sudo ignores — it skips names containing a dot).
+# With root locked that would leave NO admin access short of a live USB. So
+# before pacman removes it, leave an unowned copy behind as 10-maze-wheel: the
+# admin's current file if it parses, the packaged default otherwise. Written
+# under a dotted temporary name (ignored by sudo), validated, then moved into
+# place atomically.
+_keep_wheel_sudo() {
+    [ -d /etc/sudoers.d ] || return 0
+    command -v visudo >/dev/null 2>&1 || return 0   # no sudo, nothing to keep
+    [ -e "$_OLD_WHEEL" ] && return 0                # already a separate copy
+    _tmp="${_OLD_WHEEL}.maze-tmp.$$"
+    if [ -f "$_NEW_WHEEL" ] && visudo -cf "$_NEW_WHEEL" >/dev/null 2>&1; then
+        cat "$_NEW_WHEEL" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    else
+        printf '# Maze Linux: members of group wheel may use sudo (password required).\n%s\n' \
+            "$_WHEEL_RULE" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    fi
+    chown 0:0 "$_tmp" 2>/dev/null
+    chmod 0440 "$_tmp" 2>/dev/null
+    if visudo -cf "$_tmp" >/dev/null 2>&1 && mv -f "$_tmp" "$_OLD_WHEEL"; then
+        echo ">> maze-hardening: wheel sudo rule kept as $_OLD_WHEEL (root is locked on Maze)."
+    else
+        rm -f "$_tmp"
+        echo ">> maze-hardening: WARNING: could not keep the wheel sudo rule; make sure"
+        echo ">>   another sudoers rule grants your account admin rights BEFORE you log out."
+    fi
 }
 
 # /etc/sudoers.d is 0750 in the sudo package and in this one, but an installed
 # system inherits the live ISO's copy, which archiso created 0755. pacman never
 # changes the mode of a directory that already exists, so `pacman -Qkk` has
-# reported "Permissions mismatch" on every install since. Tighten it — only
-# ever from something looser, never loosening an admin's own choice.
+# reported "Permissions mismatch" on every install since. Remove only the bits
+# that are looser than 0750 (group write, anything for others) — never add a
+# bit, so an admin's stricter mode (0700, 0740, …) is left as it is.
 _fix_sudoers_dir() {
     _d=/etc/sudoers.d
     [ -d "$_d" ] || return 0
     [ "$(stat -c '%u' "$_d")" = 0 ] || return 0
-    case "$(stat -c '%a' "$_d")" in
-        750|700|550|500) return 0 ;;
-    esac
-    chmod 0750 "$_d" && echo ">> maze-hardening: /etc/sudoers.d tightened to 0750 (as the sudo package ships it)."
+    _m=$(stat -c '%a' "$_d") || return 0
+    [ $(( 0$_m & 027 )) -eq 0 ] && return 0
+    chmod g-w,o-rwx "$_d" && echo ">> maze-hardening: /etc/sudoers.d tightened (no group write, no access for others)."
 }
 
 post_install() {
     _fix_sudoers_dir
+    _tidy_old_wheel_rule
     _apply_sysctl
+    _load_audit_rules
     _silence_lan
     _unload_stray_wl
     echo ">> maze-hardening: sysctl hardening profile applied."
@@ -87,7 +196,20 @@ post_install() {
 post_upgrade() {
     _fix_sudoers_dir
     _apply_sysctl
+    _load_audit_rules
     _silence_lan
     _unload_stray_wl
     _tidy_old_wheel_rule
+}
+
+pre_remove() {
+    _keep_wheel_sudo
+}
+
+post_remove() {
+    _restore_lan
+    _load_audit_rules
+    echo ">> maze-hardening: the running kernel keeps the hardened sysctl values until the"
+    echo ">>   next reboot (kexec_load_disabled and unprivileged_bpf_disabled cannot be"
+    echo ">>   switched back at runtime at all)."
 }

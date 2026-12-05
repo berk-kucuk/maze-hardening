@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --install) INSTALL=1 ;;
     --repo) REPO="${2:?--repo needs a directory}"; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "build.sh: unknown option '$1'" >&2; exit 2 ;;
   esac
   shift
@@ -27,8 +27,16 @@ done
 echo ">> building with makepkg…"
 makepkg -f --nodeps
 
-PKGFILE=$(ls -t ./*.pkg.tar.* 2>/dev/null | head -1 || true)
-[ -n "$PKGFILE" ] || { echo "build.sh: no package produced" >&2; exit 1; }
+# Ask makepkg which file it just wrote, instead of guessing by modification
+# time (that could pick a .sig, a -debug package or an older build).
+PKGFILE=""
+while IFS= read -r f; do
+  case "$(basename "$f")" in
+    maze-hardening-debug-*) continue ;;
+    maze-hardening-[0-9]*) PKGFILE="$f"; break ;;
+  esac
+done < <(makepkg --packagelist)
+[ -n "$PKGFILE" ] && [ -f "$PKGFILE" ] || { echo "build.sh: no package produced" >&2; exit 1; }
 echo ">> built: $PKGFILE"
 
 if [ "$INSTALL" -eq 1 ]; then
@@ -39,6 +47,7 @@ fi
 if [ -n "$REPO" ]; then
   mkdir -p "$REPO"
   cp -f "$PKGFILE" "$REPO/"
+  [ -f "$PKGFILE.sig" ] && cp -f "$PKGFILE.sig" "$REPO/"
   echo ">> adding to repo $REPO …"
   repo-add "$REPO/maze-aur.db.tar.zst" "$REPO/$(basename "$PKGFILE")"
 fi

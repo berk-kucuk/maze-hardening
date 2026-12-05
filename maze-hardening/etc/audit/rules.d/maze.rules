@@ -1,6 +1,14 @@
 ## Maze Linux — baseline auditd rules.
 ## A moderate, low-noise set covering account, privilege, time, module and
-## network-config changes. Loaded by augenrules into the running auditd.
+## network-config changes. Loaded by augenrules into the running auditd (the
+## maze-hardening scriptlet reloads them on install/upgrade/removal).
+##
+## File watches use the syscall-filter form (-F path= / -F dir= with -F perm=)
+## instead of the old "-w PATH -p PERM" form, which auditctl flags as slower:
+## the kernel then only evaluates them for filesystem syscalls. -F perm needs
+## an arch, so every watch exists for BOTH ABIs — a 64-bit process can still
+## enter the kernel through the 32-bit (ia32) syscall table, and a b64-only
+## rule never sees that. -F dir= is recursive, like -w on a directory.
 
 # Start clean and set a reasonable backlog buffer.
 -D
@@ -8,31 +16,51 @@
 -f 1
 
 ## Account / identity changes
--w /etc/passwd -p wa -k identity
--w /etc/group -p wa -k identity
--w /etc/shadow -p wa -k identity
--w /etc/gshadow -p wa -k identity
--w /etc/sudoers -p wa -k sudoers
--w /etc/sudoers.d/ -p wa -k sudoers
+-a always,exit -F arch=b64 -F path=/etc/passwd -F perm=wa -k identity
+-a always,exit -F arch=b32 -F path=/etc/passwd -F perm=wa -k identity
+-a always,exit -F arch=b64 -F path=/etc/group -F perm=wa -k identity
+-a always,exit -F arch=b32 -F path=/etc/group -F perm=wa -k identity
+-a always,exit -F arch=b64 -F path=/etc/shadow -F perm=wa -k identity
+-a always,exit -F arch=b32 -F path=/etc/shadow -F perm=wa -k identity
+-a always,exit -F arch=b64 -F path=/etc/gshadow -F perm=wa -k identity
+-a always,exit -F arch=b32 -F path=/etc/gshadow -F perm=wa -k identity
+-a always,exit -F arch=b64 -F path=/etc/sudoers -F perm=wa -k sudoers
+-a always,exit -F arch=b32 -F path=/etc/sudoers -F perm=wa -k sudoers
+-a always,exit -F arch=b64 -F dir=/etc/sudoers.d/ -F perm=wa -k sudoers
+-a always,exit -F arch=b32 -F dir=/etc/sudoers.d/ -F perm=wa -k sudoers
 
 ## Logins / sessions
--w /var/log/lastlog -p wa -k logins
+-a always,exit -F arch=b64 -F path=/var/log/lastlog -F perm=wa -k logins
+-a always,exit -F arch=b32 -F path=/var/log/lastlog -F perm=wa -k logins
 
 ## Time changes
--a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time-change
--w /etc/localtime -p wa -k time-change
+## clock_adjtime is adjtimex's per-clock form; the *64 variants are the 32-bit
+## ABI's y2038-safe versions.
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime,clock_adjtime -k time-change
+-a always,exit -F arch=b32 -S adjtimex,settimeofday,clock_settime,clock_adjtime,stime,clock_settime64,clock_adjtime64 -k time-change
+-a always,exit -F arch=b64 -F path=/etc/localtime -F perm=wa -k time-change
+-a always,exit -F arch=b32 -F path=/etc/localtime -F perm=wa -k time-change
 
 ## Kernel module load/unload
--w /usr/bin/insmod -p x -k modules
--w /usr/bin/rmmod -p x -k modules
--w /usr/bin/modprobe -p x -k modules
--a always,exit -F arch=b64 -S init_module,delete_module -k modules
+## insmod/rmmod/modprobe are symlinks to kmod; an execute rule belongs on the
+## binary itself (a rule on the symlink's own inode does not match the exec).
+## finit_module is how kmod actually loads modules today — init_module alone
+## misses nearly every load.
+-a always,exit -F arch=b64 -F path=/usr/bin/kmod -F perm=x -k modules
+-a always,exit -F arch=b32 -F path=/usr/bin/kmod -F perm=x -k modules
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k modules
 
 ## Privilege escalation
--w /usr/bin/su -p x -k priv_esc
--w /usr/bin/sudo -p x -k priv_esc
+-a always,exit -F arch=b64 -F path=/usr/bin/su -F perm=x -k priv_esc
+-a always,exit -F arch=b32 -F path=/usr/bin/su -F perm=x -k priv_esc
+-a always,exit -F arch=b64 -F path=/usr/bin/sudo -F perm=x -k priv_esc
+-a always,exit -F arch=b32 -F path=/usr/bin/sudo -F perm=x -k priv_esc
 
 ## Network configuration
--w /etc/hosts -p wa -k network
--w /etc/hostname -p wa -k network
--w /etc/NetworkManager/ -p wa -k network
+-a always,exit -F arch=b64 -F path=/etc/hosts -F perm=wa -k network
+-a always,exit -F arch=b32 -F path=/etc/hosts -F perm=wa -k network
+-a always,exit -F arch=b64 -F path=/etc/hostname -F perm=wa -k network
+-a always,exit -F arch=b32 -F path=/etc/hostname -F perm=wa -k network
+-a always,exit -F arch=b64 -F dir=/etc/NetworkManager/ -F perm=wa -k network
+-a always,exit -F arch=b32 -F dir=/etc/NetworkManager/ -F perm=wa -k network

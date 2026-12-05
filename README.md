@@ -13,25 +13,63 @@ out.
 | Path | Contents |
 | ---- | -------- |
 | `etc/sysctl.d/99-maze-hardening.conf` | Kernel & network hardening sysctls |
+| `etc/systemd/resolved.conf.d/zz-maze-privacy.conf` | `MulticastDNS=no`, `LLMNR=no` — no hostname announcements on the LAN |
+| `etc/sudoers.d/00-maze-wheel` | `%wheel ALL=(ALL:ALL) ALL` — wheel may use sudo, **with** a password |
+| `etc/ssh/sshd_config.d/00-maze-hardening.conf` | sshd defaults (sshd itself is disabled on installed systems) |
+| `etc/audit/rules.d/maze.rules` | Baseline auditd rules: identity, sudoers, time, kernel modules, network config — for both the 64- and 32-bit syscall ABI |
+| `etc/systemd/zram-generator.conf` | zstd-compressed zram swap, sized 1:1 with RAM |
+| `etc/systemd/oomd.conf.d/`, `system/-.slice.d/`, `system/user@.service.d/` | systemd-oomd thresholds: kill the heaviest app instead of freezing |
+| `usr/lib/modprobe.d/10-maze-broadcom-wl.conf` + `usr/lib/udev/rules.d/80-maze-broadcom-wl.rules` | Broadcom `wl` is loaded only when a Broadcom network controller exists |
+| `usr/lib/systemd/system-preset/80-maze-network.preset` | NetworkManager is the only network manager (systemd-networkd stays off) |
 
 Highlights of the sysctl profile:
 
 - **Kernel:** hide kernel pointers (`kptr_restrict=2`), root-only `dmesg`,
   YAMA `ptrace_scope=1`, disable unprivileged eBPF + harden the JIT, disable
-  runtime `kexec`, restrict SysRq, no TTY line-discipline autoload.
+  runtime `kexec`, no unprivileged `perf`, `userfaultfd` or `io_uring`, no
+  TIOCSTI, SysRq limited to SAK + sync/remount/reboot (`180`), no TTY
+  line-discipline autoload.
 - **Filesystem:** no setuid core dumps, hardlink/symlink/FIFO/regular-file
   protections in world-writable dirs.
 - **Network:** reverse-path filtering in **loose mode** (anti-spoofing that
-  still tolerates VPN/container asymmetric routing), SYN cookies, ignore ICMP
-  redirects, reject source-routed packets, smurf-attack mitigation, log martians.
+  still tolerates VPN/container asymmetric routing), SYN cookies, RFC 1337,
+  ignore ICMP redirects, reject source-routed packets, smurf-attack mitigation,
+  log martians, IPv6 privacy addresses.
 
-The file lives in `/etc` and is marked `backup`, so pacman preserves your local
-edits across upgrades (new versions land as `.pacnew`).
+Every file in `/etc` is marked `backup`, so pacman preserves your local edits
+across upgrades (new versions land as `.pacnew`).
 
 ## Ready out of the box
 
-A `.install` scriptlet runs `sysctl --system` on install so the hardening
-profile is live immediately — no reboot required.
+The `.install` scriptlet, on install and upgrade:
+
+- runs `sysctl --system`, so the profile is live immediately — no reboot;
+- masks `passim` and `avahi-daemon` **once** (an admin who unmasks them later
+  is left alone): `sudo systemctl unmask avahi-daemon.socket avahi-daemon.service`;
+- unloads a stray `wl` module that drives nothing (decided from sysfs; never
+  touched while a Broadcom controller is present);
+- tightens `/etc/sudoers.d` if it is looser than `0750`;
+- reloads the audit rules (`augenrules --load`) when auditd is running, so
+  changed rules are active without a reboot (also on removal). If the audit
+  system is locked (`-e 2`), it says so and the rules apply at the next boot.
+
+## Trade-offs you may want to change
+
+Put overrides in a file that is read **after** ours for sysctl
+(`/etc/sysctl.d/99-zz-*.conf`) and **before** ours for sshd
+(`/etc/ssh/sshd_config.d/00-a-*.conf` — sshd keeps the first value it reads).
+
+- **io_uring** is refused for unprivileged programs. Most fall back to normal
+  I/O; a few (some QEMU disk setups, io_uring tools) fail. Allow one group with
+  `kernel.io_uring_group = <gid>`, or everyone with `kernel.io_uring_disabled = 0`.
+- **One-way at runtime:** `kernel.kexec_load_disabled` and
+  `kernel.unprivileged_bpf_disabled` cannot be switched back until a reboot,
+  even after removing the package. kexec off also means no kdump.
+- **sshd:** password login stays on; root login, agent and TCP forwarding are
+  off and `MaxSessions` is 2 — this also blocks VS Code Remote-SSH. Allow it with
+  `printf 'AllowTcpForwarding yes\nMaxSessions 10\n' | sudo tee /etc/ssh/sshd_config.d/00-a-forwarding.conf`.
+- **LAN discovery** (printers, `.local` names): prefer NetworkManager's
+  per-connection `connection.mdns` / `connection.llmnr` over editing the global file.
 
 ## Not shipped here (on purpose)
 
@@ -84,7 +122,15 @@ sudo pacman -S maze-hardening
 
 Optionally install `mazelinux-keyring` as well; it keeps the signing key up to date through pacman.
 
-Remove with `sudo pacman -Rns maze-hardening`.
+### Removing
+
+`maze-meta` depends on this package, so it can only be removed together with
+`maze-meta` (`sudo pacman -Rns maze-meta maze-hardening`). Removal is safe for
+admin access: root is locked on Maze, so before `00-maze-wheel` is deleted the
+scriptlet keeps the wheel rule as an unowned `/etc/sudoers.d/10-maze-wheel`
+(reinstalling tidies it away again). It also unmasks `passim`/`avahi-daemon`
+(without starting them). The running kernel keeps the hardened sysctl values
+until the next reboot.
 
 ### Build from source
 
@@ -100,14 +146,21 @@ makepkg -si
 ```
 maze-hardening/
 ├── PKGBUILD  build.sh  README.md  maze-hardening.install
-└── maze-hardening/   # payload — verbatim mirror of the target filesystem
-    └── etc/...
+└── maze-hardening/   # payload — mirror of the target filesystem
+    ├── etc/...
+    └── usr/...
 ```
 
 ```sh
 ./build.sh
 ./build.sh --repo ../MazeLinux/localrepo
 ```
+
+`check()` refuses to build a package whose sudoers file does not pass
+`visudo -c` (needs `sudo`), whose sshd drop-in fails `sshd -t`, whose audit
+rules have an unexpected form or name a syscall unknown to `ausyscall`, or whose payload has CRLF line
+endings or anything other than plain files. `package()` installs every file
+with an explicit mode, independent of the checkout's file modes.
 
 ## License
 

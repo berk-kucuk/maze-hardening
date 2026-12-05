@@ -1,2 +1,5 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Auto detect text files and perform LF normalization. Everything in the payload
+# is a config file read by sudo/sshd/systemd/auditd: force LF on checkout on any
+# platform (a CRLF sudoers file does not parse).
+* text=auto eol=lf
+*.zst binary
